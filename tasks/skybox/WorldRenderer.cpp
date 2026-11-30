@@ -1,5 +1,6 @@
 #include "WorldRenderer.hpp"
 #include "PipelineDepth.hpp"
+#include "GBufferFormats.hpp"
 #include <etna/GlobalContext.hpp>
 #include <etna/Etna.hpp>
 #include <etna/PipelineManager.hpp>
@@ -8,6 +9,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
 #include <cstring>
+#include <cmath>
 #include <algorithm>
 #include <vector>
 #include <span>
@@ -18,9 +20,6 @@
 
 namespace
 {
-constexpr std::array<vk::Format, 2> kFormats = {
-  vk::Format::eR8G8B8A8Unorm, vk::Format::eR16G16B16A16Sfloat
-};
 constexpr vk::PipelineStageFlags2 kDepthStages =
     vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests;
 constexpr vk::AccessFlags2 kDepthRead = vk::AccessFlagBits2::eDepthStencilAttachmentRead;
@@ -33,14 +32,16 @@ void viewport(vk::CommandBuffer cmd, glm::uvec2 res)
 
 void beginRender(vk::CommandBuffer cmd, glm::uvec2 res,
                  std::span<const vk::ImageView> colorViews, bool clearColors,
-                 vk::ImageView depthView = {}, bool clearDepth = false)
+                 vk::ImageView depthView = {}, bool clearDepth = false, bool loadColors = false,
+                 const vk::Rect2D* renderBounds = nullptr)
 {
-  std::array<vk::RenderingAttachmentInfo, 2> colors{};
+  std::array<vk::RenderingAttachmentInfo, 3> colors{};
   for (size_t i = 0; i < colorViews.size(); ++i)
   {
     colors[i].imageView = colorViews[i];
     colors[i].imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
-    colors[i].loadOp = clearColors ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eDontCare;
+    colors[i].loadOp = clearColors ? vk::AttachmentLoadOp::eClear :
+        (loadColors ? vk::AttachmentLoadOp::eLoad : vk::AttachmentLoadOp::eDontCare);
     colors[i].storeOp = vk::AttachmentStoreOp::eStore;
     colors[i].clearValue.color = vk::ClearColorValue(std::array<float, 4>{0.f, 0.f, 0.f, 0.f});
   }
@@ -48,13 +49,14 @@ void beginRender(vk::CommandBuffer cmd, glm::uvec2 res,
   if (depthView)
   {
     depth.imageView = depthView;
-    depth.imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+    depth.imageLayout = clearDepth ? vk::ImageLayout::eDepthStencilAttachmentOptimal :
+                                     vk::ImageLayout::eDepthStencilReadOnlyOptimal;
     depth.loadOp = clearDepth ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
-    depth.storeOp = vk::AttachmentStoreOp::eStore;
+    depth.storeOp = clearDepth ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eNone;
     depth.clearValue.depthStencil = vk::ClearDepthStencilValue{1.f, 0};
   }
   vk::RenderingInfo info{};
-  info.renderArea = vk::Rect2D{{0, 0}, {res.x, res.y}};
+  info.renderArea = renderBounds ? *renderBounds : vk::Rect2D{{0, 0}, {res.x, res.y}};
   info.layerCount = 1;
   info.colorAttachmentCount = uint32_t(colorViews.size());
   info.pColorAttachments = colorViews.empty() ? nullptr : colors.data();
@@ -73,11 +75,38 @@ void toSampled(vk::CommandBuffer cmd, const etna::Image& image, vk::ImageAspectF
                   aspect);
 }
 
-void toColorAttachment(vk::CommandBuffer cmd, const etna::Image& image)
+void toColorAttachment(vk::CommandBuffer cmd, const etna::Image& image, bool load = false)
 {
+  vk::AccessFlags2 access = vk::AccessFlagBits2::eColorAttachmentWrite;
+  if (load) access |= vk::AccessFlagBits2::eColorAttachmentRead;
   etna::set_state(cmd, image.get(), vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                  vk::AccessFlagBits2::eColorAttachmentWrite,
+                  access,
                   vk::ImageLayout::eColorAttachmentOptimal, vk::ImageAspectFlagBits::eColor);
+}
+
+// Conservative screen bounds of the decal. When it intersects the eye plane,
+// use the whole viewport for the snapshot; rasterization is still a box draw.
+vk::Rect2D decalBounds(const glm::mat4& boxToClip, glm::uvec2 res)
+{
+  glm::vec2 lo(1.f), hi(-1.f);
+  for (int z : {-1, 1})
+    for (int y : {-1, 1})
+      for (int x : {-1, 1})
+      {
+        const glm::vec4 p = boxToClip * glm::vec4(float(x), float(y), float(z), 1.f);
+        if (p.w <= 0.0001f) return vk::Rect2D{{0, 0}, {res.x, res.y}};
+        lo = glm::min(lo, glm::vec2(p) / p.w);
+        hi = glm::max(hi, glm::vec2(p) / p.w);
+      }
+  if (lo.x >= 1.f || lo.y >= 1.f || hi.x <= -1.f || hi.y <= -1.f)
+    return vk::Rect2D{{0, 0}, {0, 0}};
+  const glm::vec2 a = (glm::clamp(lo, glm::vec2(-1.f), glm::vec2(1.f)) * 0.5f + 0.5f) * glm::vec2(res);
+  const glm::vec2 b = (glm::clamp(hi, glm::vec2(-1.f), glm::vec2(1.f)) * 0.5f + 0.5f) * glm::vec2(res);
+  const int32_t x0 = std::max(0, int32_t(std::floor(a.x)) - 1);
+  const int32_t y0 = std::max(0, int32_t(std::floor(a.y)) - 1);
+  const int32_t x1 = std::min(int32_t(res.x), int32_t(std::ceil(b.x)) + 1);
+  const int32_t y1 = std::min(int32_t(res.y), int32_t(std::ceil(b.y)) + 1);
+  return vk::Rect2D{{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
 }
 
 vk::PipelineRasterizationStateCreateInfo rasterState()
@@ -105,17 +134,21 @@ void WorldRenderer::resizeDepth(glm::uvec2 res)
   for (uint32_t format = 0; format < 2; ++format)
     for (uint32_t ping = 0; ping < 2; ++ping)
     {
-      auto createGImage = [&](const char* name) {
+      auto createGImage = [&](const char* name, vk::Format imageFormat) {
         return ctx.createImage(etna::Image::CreateInfo{
           .extent = vk::Extent3D{res.x, res.y, 1},
           .name = name,
-          .format = kFormats[format],
+          .format = imageFormat,
           .imageUsage = vk::ImageUsageFlagBits::eColorAttachment |
-                        vk::ImageUsageFlagBits::eSampled,
+                        vk::ImageUsageFlagBits::eSampled |
+                        vk::ImageUsageFlagBits::eTransferSrc |
+                        vk::ImageUsageFlagBits::eTransferDst,
         });
       };
-      gBuffers[format][ping].albedoAO = createGImage("G0_albedo_AO");
-      gBuffers[format][ping].normalRM = createGImage("G1_octNormal_roughness_metalness");
+      auto& gb = gBuffers[format][ping];
+      gb.albedo = createGImage(ping ? "DecalSnapshot_Albedo" : "G0_Albedo", gbuffer::formats[format][0]);
+      gb.normal = createGImage(ping ? "DecalSnapshot_Normal" : "G1_WorldNormal_OctRG", gbuffer::formats[format][1]);
+      gb.material = createGImage(ping ? "DecalSnapshot_Material" : "G2_Material_Roughness_Metallic_AO", gbuffer::formats[format][2]);
     }
 }
 
@@ -193,6 +226,14 @@ void WorldRenderer::allocateResources(glm::uvec2 res)
   decalNormals = createDecalTexture("decals_tangent_normals_atlas");
   decalRoughness = createDecalTexture("decals_roughness_atlas");
   sampler = etna::Sampler(etna::Sampler::CreateInfo{.name = "terrain_linear_sampler"});
+  gbufferSampler = ctx.getDevice().createSamplerUnique(vk::SamplerCreateInfo{
+    .magFilter = vk::Filter::eNearest,
+    .minFilter = vk::Filter::eNearest,
+    .mipmapMode = vk::SamplerMipmapMode::eNearest,
+    .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+    .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+    .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+  }).value;
 
   std::vector<uint32_t> meshIndices;
   meshIndices.reserve(kIndexCount);
@@ -239,7 +280,7 @@ void WorldRenderer::loadShaders()
   etna::create_program("terrain_surface", {SKYBOX_SHADERS_ROOT "terrain.frag.spv",
                                              SKYBOX_SHADERS_ROOT "terrain.vert.spv"});
   etna::create_program("projective_decal", {SKYBOX_SHADERS_ROOT "decal.frag.spv",
-                                             SKYBOX_SHADERS_ROOT "fullscreen.vert.spv"});
+                                             SKYBOX_SHADERS_ROOT "decal.vert.spv"});
   etna::create_program("deferred_lighting", {SKYBOX_SHADERS_ROOT "lighting.frag.spv",
                                                SKYBOX_SHADERS_ROOT "fullscreen.vert.spv"});
 }
@@ -264,7 +305,7 @@ void WorldRenderer::setupPipelines(vk::Format swapchainFormat)
   {
     auto surfaceInfo = etna::GraphicsPipeline::CreateInfo{
       .rasterizationConfig = rasterState(),
-      .fragmentShaderOutput = {.colorAttachmentFormats = {kFormats[i], kFormats[i]},
+      .fragmentShaderOutput = {.colorAttachmentFormats = {gbuffer::formats[i][0], gbuffer::formats[i][1], gbuffer::formats[i][2]},
                                .depthAttachmentFormat = vk::Format::eD32Sfloat},
     };
     depth_pipeline::configure(surfaceInfo, true, false, vk::CompareOp::eEqual);
@@ -272,7 +313,7 @@ void WorldRenderer::setupPipelines(vk::Format swapchainFormat)
 
     auto decalInfo = etna::GraphicsPipeline::CreateInfo{
       .rasterizationConfig = rasterState(),
-      .fragmentShaderOutput = {.colorAttachmentFormats = {kFormats[i], kFormats[i]}},
+      .fragmentShaderOutput = {.colorAttachmentFormats = {gbuffer::formats[i][0], gbuffer::formats[i][1], gbuffer::formats[i][2]}},
     };
     depth_pipeline::configure(decalInfo, false, false, vk::CompareOp::eAlways);
     decalPipelines[i] = manager.createGraphicsPipeline("projective_decal", decalInfo);
@@ -295,7 +336,7 @@ void WorldRenderer::update(const FramePacket& packet)
   lighting.invViewProj = glm::inverse(draw.viewProj);
   lighting.eye = draw.eye;
   lighting.light = draw.light;
-  lighting.options = glm::vec4(draw.detail.w, draw.levels.w, 0.f, 0.f);
+  lighting.options = glm::vec4(draw.detail.w, draw.levels.w, float(gbufferDebug), 0.f);
   rocks.update(draw, noise);
 }
 
@@ -321,11 +362,15 @@ void WorldRenderer::drawGui()
   ImGui::SliderFloat("Height detail", &draw.detail.y, 0.f, 2.5f);
 
   ImGui::SeparatorText("G-buffer and GPU profiling");
-  ImGui::Checkbox("Compact G-buffer (RGBA8)", &compactGBuffer);
-  const int bytesPerPixel = compactGBuffer ? 8 : 16;
+  ImGui::Checkbox("Compact G-buffer (RGBA8 / RG8 / RGBA8)", &compactGBuffer);
+  const int bytesPerPixel = gbuffer::bytesPerPixel[compactGBuffer ? 0 : 1];
+  const char* debugViews[] = {"Lit", "Albedo", "World normals", "Roughness", "Metallic", "AO", "Material (R/M/AO)", "Depth"};
+  ImGui::Combo("G-buffer view", &gbufferDebug, debugViews, IM_ARRAYSIZE(debugViews));
   const double mib = double(resolution.x) * resolution.y * (bytesPerPixel + 4) / (1024.0 * 1024.0);
   ImGui::Text("G-buffer: %d B/px + depth: 4 B/px", bytesPerPixel);
   ImGui::Text("Active attachments: %.2f MiB at %u x %u", mib, resolution.x, resolution.y);
+  ImGui::Text("Active decal snapshot: %.2f MiB", double(resolution.x) * resolution.y * bytesPerPixel / (1024.0 * 1024.0));
+  ImGui::TextUnformatted("GPU profiler: GBufferCompact / GBufferWide");
 
   ImGui::SeparatorText("Projective decals");
   ImGui::Checkbox("Enable decals", &decalsEnabled);
@@ -362,6 +407,8 @@ void WorldRenderer::writeDecalBuffer(uint32_t slot)
     m = glm::rotate(m, glm::radians(d.yawDeg), glm::vec3(0.f, 1.f, 0.f));
     m = glm::scale(m, glm::max(d.halfSize, glm::vec3(0.1f)));
     gpu[i].boxToWorld = m;
+    gpu[i].boxToClip = draw.viewProj * m;
+    decalClipTransforms[i] = gpu[i].boxToClip;
     gpu[i].worldToBox = glm::inverse(m);
     gpu[i].tint = glm::vec4(d.tint, 1.f);
     gpu[i].controls = glm::vec4(d.opacity * (d.enabled ? 1.f : 0.f),
@@ -529,26 +576,36 @@ void WorldRenderer::renderWorld(vk::CommandBuffer cmd, vk::Image target, vk::Ima
     cmd.endRendering();
   }
 
-  {
-    ETNA_PROFILE_GPU(cmd, GBufferPass);
+  const auto fillGBuffer = [&] {
     auto& gb = gBuffers[fmt][0];
-    toColorAttachment(cmd, gb.albedoAO);
-    toColorAttachment(cmd, gb.normalRM);
-    etna::set_state(cmd, depth.get(), kDepthStages, kDepthRead,
-                    vk::ImageLayout::eDepthStencilAttachmentOptimal, vk::ImageAspectFlagBits::eDepth);
+    toColorAttachment(cmd, gb.albedo);
+    toColorAttachment(cmd, gb.normal);
+    toColorAttachment(cmd, gb.material);
+    etna::set_state(cmd, depth.get(), kDepthStages | vk::PipelineStageFlagBits2::eFragmentShader,
+                    kDepthRead | vk::AccessFlagBits2::eShaderSampledRead,
+                    vk::ImageLayout::eDepthStencilReadOnlyOptimal, vk::ImageAspectFlagBits::eDepth);
     etna::flush_barriers(cmd);
-    const std::array<vk::ImageView,2> colors{gb.albedoAO.getView({}), gb.normalRM.getView({})};
+    const std::array<vk::ImageView,3> colors{gb.albedo.getView({}), gb.normal.getView({}), gb.material.getView({})};
     beginRender(cmd, resolution, colors, true, depthView);
     drawTerrain(cmd, false);
     rocks.render(cmd, heightMap, sampler, draw, frameSlot, false, fmt);
     cmd.endRendering();
+  };
+  if (compactGBuffer)
+  {
+    ETNA_PROFILE_GPU(cmd, GBufferCompact);
+    fillGBuffer();
+  }
+  else
+  {
+    ETNA_PROFILE_GPU(cmd, GBufferWide);
+    fillGBuffer();
   }
 
-  toSampled(cmd, depth, vk::ImageAspectFlagBits::eDepth);
-  toSampled(cmd, gBuffers[fmt][0].albedoAO, vk::ImageAspectFlagBits::eColor);
-  toSampled(cmd, gBuffers[fmt][0].normalRM, vk::ImageAspectFlagBits::eColor);
-  etna::flush_barriers(cmd);
-  uint32_t current = 0;
+  auto& gb = gBuffers[fmt][0];
+  auto& snapshot = gBuffers[fmt][1];
+  const std::array<etna::Image*, 3> liveImages{&gb.albedo, &gb.normal, &gb.material};
+  const std::array<etna::Image*, 3> snapshotImages{&snapshot.albedo, &snapshot.normal, &snapshot.material};
 
   if (decalsEnabled && globalDecalOpacity > 0.f)
   {
@@ -557,41 +614,63 @@ void WorldRenderer::renderWorld(vk::CommandBuffer cmd, vk::Image target, vk::Ima
     for (uint32_t i = 0; i < kDecalCount; ++i)
     {
       if (!decals[i].enabled || decals[i].opacity <= 0.f) continue;
-      auto& source = gBuffers[fmt][current];
-      const uint32_t destinationIndex = current ^ 1u;
-      auto& destination = gBuffers[fmt][destinationIndex];
-      toColorAttachment(cmd, destination.albedoAO);
-      toColorAttachment(cmd, destination.normalRM);
+      const vk::Rect2D bounds = decalBounds(decalClipTransforms[i], resolution);
+      if (!bounds.extent.width || !bounds.extent.height) continue;
+
+      // Snapshot just the projected rectangle. Reading a separate image avoids
+      // attachment feedback loops and permits correct blending of decoded normals.
+      // Each decal reads the result of previous decals, including overlaps.
+      for (size_t j = 0; j < liveImages.size(); ++j)
+      {
+        etna::set_state(cmd, liveImages[j]->get(), vk::PipelineStageFlagBits2::eTransfer,
+                        vk::AccessFlagBits2::eTransferRead, vk::ImageLayout::eTransferSrcOptimal,
+                        vk::ImageAspectFlagBits::eColor);
+        etna::set_state(cmd, snapshotImages[j]->get(), vk::PipelineStageFlagBits2::eTransfer,
+                        vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eTransferDstOptimal,
+                        vk::ImageAspectFlagBits::eColor);
+      }
       etna::flush_barriers(cmd);
-      const std::array<vk::ImageView,2> colors{
-        destination.albedoAO.getView({}), destination.normalRM.getView({})};
-      beginRender(cmd, resolution, colors, false);
+      const vk::ImageSubresourceLayers layer{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+      const vk::Offset3D offset{bounds.offset.x, bounds.offset.y, 0};
+      const std::array<vk::ImageCopy, 1> regions{vk::ImageCopy{layer, offset, layer, offset,
+                                vk::Extent3D{bounds.extent.width, bounds.extent.height, 1}}};
+      for (size_t j = 0; j < liveImages.size(); ++j)
+      {
+        cmd.copyImage(liveImages[j]->get(), vk::ImageLayout::eTransferSrcOptimal,
+                      snapshotImages[j]->get(), vk::ImageLayout::eTransferDstOptimal, regions);
+        toSampled(cmd, *snapshotImages[j], vk::ImageAspectFlagBits::eColor);
+        toColorAttachment(cmd, *liveImages[j], true);
+      }
+      etna::flush_barriers(cmd);
+      const std::array<vk::ImageView,3> colors{
+        gb.albedo.getView({}), gb.normal.getView({}), gb.material.getView({})};
+      // LOAD preserves every pixel outside the actual decal volume.
+      beginRender(cmd, resolution, colors, false, {}, false, true, &bounds);
+      cmd.setScissor(0, {bounds});
       auto descriptor = etna::create_descriptor_set(shader.getDescriptorLayoutId(0), cmd, {
-        etna::Binding{0, source.albedoAO.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-        etna::Binding{1, source.normalRM.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-        etna::Binding{2, depth.genBinding(sampler.get(), vk::ImageLayout::eDepthStencilReadOnlyOptimal)},
-        etna::Binding{3, decalAlbedo.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-        etna::Binding{4, decalNormals.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-        etna::Binding{5, decalRoughness.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-        etna::Binding{6, decalGpuBuffers[frameSlot].genBinding()},
+        etna::Binding{0, snapshot.albedo.genBinding(gbufferSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+        etna::Binding{1, snapshot.normal.genBinding(gbufferSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+        etna::Binding{2, snapshot.material.genBinding(gbufferSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+        etna::Binding{3, depth.genBinding(gbufferSampler.get(), vk::ImageLayout::eDepthStencilReadOnlyOptimal)},
+        etna::Binding{4, decalAlbedo.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+        etna::Binding{5, decalNormals.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+        etna::Binding{6, decalRoughness.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+        etna::Binding{7, decalGpuBuffers[frameSlot].genBinding()},
       });
       auto& p = decalPipelines[fmt];
       cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, p.getVkPipeline());
       cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, p.getVkPipelineLayout(),
                              0, {descriptor.getVkSet()}, {});
-      const DecalPush push{lighting.invViewProj,
-                           glm::vec4(float(resolution.x), float(resolution.y), 0.f, 0.f),
+      const DecalPush push{lighting.invViewProj, draw.eye,
                            glm::vec4(float(i), globalDecalOpacity, globalDecalNormals, globalDecalRoughness)};
-      cmd.pushConstants(p.getVkPipelineLayout(), vk::ShaderStageFlagBits::eFragment,
+      cmd.pushConstants(p.getVkPipelineLayout(), vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
                         0, sizeof(push), &push);
-      cmd.draw(3, 1, 0, 0);
+      cmd.draw(36, 1, 0, 0); // 12 triangles forming the oriented decal box.
       cmd.endRendering();
-      toSampled(cmd, destination.albedoAO, vk::ImageAspectFlagBits::eColor);
-      toSampled(cmd, destination.normalRM, vk::ImageAspectFlagBits::eColor);
-      etna::flush_barriers(cmd);
-      current = destinationIndex;
     }
   }
+  for (auto* image : liveImages) toSampled(cmd, *image, vk::ImageAspectFlagBits::eColor);
+  etna::flush_barriers(cmd);
 
   {
     ETNA_PROFILE_GPU(cmd, DeferredLightPass);
@@ -603,17 +682,18 @@ void WorldRenderer::renderWorld(vk::CommandBuffer cmd, vk::Image target, vk::Ima
     beginRender(cmd, resolution, colors, true);
     auto shader = etna::get_shader_program("deferred_lighting");
     auto descriptor = etna::create_descriptor_set(shader.getDescriptorLayoutId(0), cmd, {
-      etna::Binding{0, gBuffers[fmt][current].albedoAO.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-      etna::Binding{1, gBuffers[fmt][current].normalRM.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-      etna::Binding{2, depth.genBinding(sampler.get(), vk::ImageLayout::eDepthStencilReadOnlyOptimal)},
-      etna::Binding{3, sky.getBinding()},
+      etna::Binding{0, gb.albedo.genBinding(gbufferSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+      etna::Binding{1, gb.normal.genBinding(gbufferSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+      etna::Binding{2, gb.material.genBinding(gbufferSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+      etna::Binding{3, depth.genBinding(gbufferSampler.get(), vk::ImageLayout::eDepthStencilReadOnlyOptimal)},
+      etna::Binding{4, sky.getBinding()},
     }, BarrierBehavior::eSuppressBarriers);
     cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, lightingPipeline.getVkPipeline());
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, lightingPipeline.getVkPipelineLayout(),
                            0, {descriptor.getVkSet()}, {});
 
     lighting.light = draw.light;
-    lighting.options = glm::vec4(draw.detail.w, draw.levels.w, 0.f, 0.f);
+    lighting.options = glm::vec4(draw.detail.w, draw.levels.w, float(gbufferDebug), 0.f);
     cmd.pushConstants(lightingPipeline.getVkPipelineLayout(), vk::ShaderStageFlagBits::eFragment,
                       0, sizeof(lighting), &lighting);
     cmd.draw(3, 1, 0, 0);

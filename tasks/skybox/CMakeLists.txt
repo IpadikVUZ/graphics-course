@@ -21,6 +21,7 @@ target_add_shaders(skybox
   shaders/rocks.frag
   shaders/fullscreen.vert
   shaders/lighting.frag
+  shaders/decal.vert
   shaders/decal.frag
   shaders/decal_generate.comp
   shaders/sky_bake.comp

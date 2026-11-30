@@ -1,4 +1,5 @@
 #version 450
+layout(early_fragment_tests) in;
 
 layout(set = 0, binding = 0) uniform sampler2D heightMap;
 layout(set = 0, binding = 1) uniform sampler2D albedoAtlas;
@@ -16,8 +17,9 @@ layout(push_constant) uniform DrawSettings {
 layout(location = 0) in vec2 iUV;
 layout(location = 1) in vec3 iWorld;
 
-layout(location = 0) out vec4 outAlbedoAO;
-layout(location = 1) out vec4 outNormalRM;
+layout(location = 0) out vec4 outAlbedo;
+layout(location = 1) out vec4 outNormal;
+layout(location = 2) out vec4 outMaterial;
 
 vec2 octEncode(vec3 n) {
     n /= abs(n.x) + abs(n.y) + abs(n.z);
@@ -66,8 +68,9 @@ void main() {
     if (h < 0.0) {
         float depth = smoothstep(0.03, 0.63, -h);
         vec3 water = mix(vec3(0.08, 0.40, 0.46), vec3(0.025, 0.13, 0.23), depth);
-        outAlbedoAO = vec4(water, 1.0);
-        outNormalRM = vec4(octEncode(vec3(0.0, 1.0, 0.0)), 0.12, 0.0);
+        outAlbedo = vec4(water, 1.0);
+        outNormal = vec4(octEncode(vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
+        outMaterial = vec4(0.12, 0.0, 1.0, 1.0);
         return;
     }
 
@@ -88,6 +91,7 @@ void main() {
     vec2 bump = sand.slope*w0 + grass.slope*w1 + rock.slope*w2 + snow.slope*w3;
     vec3 N = normalize(vec3(-(geomSlope.x + bump.x * params.detail.y), 1.0,
                              -(geomSlope.y + bump.y * params.detail.y)));
-    outAlbedoAO = vec4(albedo, 1.0);
-    outNormalRM = vec4(octEncode(N), roughness, 0.0);
+    outAlbedo = vec4(albedo, 1.0);
+    outNormal = vec4(octEncode(N), 0.0, 1.0);
+    outMaterial = vec4(roughness, 0.0, 1.0, 1.0);
 }

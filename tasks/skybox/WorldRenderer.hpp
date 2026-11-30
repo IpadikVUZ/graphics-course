@@ -34,8 +34,9 @@ private:
 
   struct GBuffer
   {
-    etna::Image albedoAO;
-    etna::Image normalRM;
+    etna::Image albedo;
+    etna::Image normal;
+    etna::Image material;
   };
   struct DecalControl
   {
@@ -74,6 +75,7 @@ private:
   etna::Image decalRoughness;
   etna::Sampler sampler;
   vk::UniqueSampler materialSampler;
+  vk::UniqueSampler gbufferSampler;
   std::array<etna::Buffer, 3> textureStaging;
   etna::Buffer indices;
   std::array<etna::Buffer, 2> decalGpuBuffers;
@@ -92,11 +94,13 @@ private:
     {{  -6.f, 4.f, -23.f},  12.f, {8.0f, 10.f, 6.0f}, 3, 0.83f, 0.40f, 1.00f, {1.f, 1.f, 1.f}, true},
     {{  22.f, 4.f, -16.f}, -42.f, {5.5f, 10.f, 5.0f}, 1, 0.76f, 0.75f, 0.70f, {1.f, 1.f, 1.f}, true},
   }};
+  std::array<glm::mat4, kDecalCount> decalClipTransforms{};
   glm::uvec2 resolution{};
   bool pendingGeneration = true;
   bool pendingTextureUpload = true;
   bool pendingDecalTextures = true;
   bool compactGBuffer = true;
+  int gbufferDebug = 0;
   bool decalsEnabled = true;
   float globalDecalOpacity = 1.0f;
   float globalDecalNormals = 1.0f;

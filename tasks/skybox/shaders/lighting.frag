@@ -1,8 +1,9 @@
 #version 450
-layout(set=0, binding=0) uniform sampler2D gAlbedoAO;
-layout(set=0, binding=1) uniform sampler2D gNormalRM;
-layout(set=0, binding=2) uniform sampler2D gDepth;
-layout(set=0, binding=3) uniform samplerCube skyCubemap;
+layout(set=0, binding=0) uniform sampler2D gAlbedo;
+layout(set=0, binding=1) uniform sampler2D gNormal;
+layout(set=0, binding=2) uniform sampler2D gMaterial;
+layout(set=0, binding=3) uniform sampler2D gDepth;
+layout(set=0, binding=4) uniform samplerCube skyCubemap;
 
 layout(push_constant) uniform LightingSettings {
     mat4 invViewProj;
@@ -35,7 +36,8 @@ void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     ivec2 size = textureSize(gDepth, 0);
     float z = texelFetch(gDepth, p, 0).r;
-    if (z >= 0.999999) {
+    if (z >= 1.0) {
+        if (params.options.z != 0.0) { outColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
         vec2 uv = (vec2(p) + 0.5) / vec2(size);
         vec4 worldFar = params.invViewProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
         vec3 rayDir = normalize(worldFar.xyz - params.eye.xyz * worldFar.w);
@@ -44,8 +46,9 @@ void main() {
         outColor = vec4(pow(max(skyColor, vec3(0.0)), vec3(1.0/2.2)), 1.0);
         return;
     }
-    vec4 g0 = texelFetch(gAlbedoAO, p, 0);
-    vec4 g1 = texelFetch(gNormalRM, p, 0);
+    vec4 g0 = texelFetch(gAlbedo, p, 0);
+    vec2 g1 = texelFetch(gNormal, p, 0).rg;
+    vec3 g2 = texelFetch(gMaterial, p, 0).rgb;
     vec2 uv = (vec2(p) + 0.5) / vec2(size);
 
     vec4 clip = vec4(uv * 2.0 - 1.0, z, 1.0);
@@ -53,10 +56,24 @@ void main() {
     vec3 world = h.xyz / h.w;
 
     vec3 albedo = g0.rgb;
-    float ao = g0.a;
-    vec3 N = octDecode(g1.xy);
-    float roughness = clamp(g1.z, 0.06, 1.0);
-    float metalness = clamp(g1.w, 0.0, 1.0);
+    float ao = g2.b;
+    vec3 N = octDecode(g1);
+    float roughness = clamp(g2.r, 0.06, 1.0);
+    float metalness = clamp(g2.g, 0.0, 1.0);
+
+    int debugMode = int(params.options.z);
+    if (debugMode != 0) {
+        vec3 value = vec3(0.0);
+        if (debugMode == 1) value = pow(max(albedo, vec3(0.0)), vec3(1.0 / 2.2));
+        if (debugMode == 2) value = N * 0.5 + 0.5;
+        if (debugMode == 3) value = vec3(g2.r);
+        if (debugMode == 4) value = vec3(metalness);
+        if (debugMode == 5) value = vec3(ao);
+        if (debugMode == 6) value = g2;
+        if (debugMode == 7) value = vec3(z);
+        outColor = vec4(value, 1.0);
+        return;
+    }
 
     vec3 V = normalize(params.eye.xyz - world);
     vec3 toLight = params.light.xyz - world;
