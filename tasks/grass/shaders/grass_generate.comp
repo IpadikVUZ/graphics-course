@@ -1,0 +1,85 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D heightMap;
+layout(set = 0, binding = 1) uniform sampler2D placementMask;
+struct Blade { vec4 positionHeight; vec4 widthAngleColorPhase; };
+layout(std430, set = 0, binding = 2) writeonly buffer Visible { Blade blades[]; } visible;
+// Exact VkDrawIndexedIndirectCommand layout (20 bytes).
+layout(std430, set = 0, binding = 3) buffer Indirect {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+} command;
+layout(push_constant) uniform Settings {
+    mat4 viewProj;
+    vec4 eyeRadius;
+    vec4 levels;
+    vec4 config;
+    ivec4 grid;
+} p;
+
+uint hash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+float random(uint seed, uint stream) {
+    return float(hash(seed ^ (stream * 0x9e3779b9u)) >> 8) / 16777216.0;
+}
+float terrainVertex(vec2 uv) { return max(textureLod(heightMap, uv, 0.0).r, 0.0); }
+// Match the exact diagonal and interpolation of the terrain index grid.
+float terrainHeight(vec2 uv) {
+    vec2 gridPos = uv * 256.0;
+    vec2 cell = min(floor(gridPos), vec2(255.0));
+    vec2 f = gridPos - cell;
+    float a = terrainVertex(cell / 256.0);
+    float b = terrainVertex((cell + vec2(1,0)) / 256.0);
+    float c = terrainVertex((cell + vec2(0,1)) / 256.0);
+    float d = terrainVertex((cell + vec2(1,1)) / 256.0);
+    return f.x + f.y <= 1.0 ? a + (b-a)*f.x + (c-a)*f.y
+                             : d + (c-d)*(1.0-f.x) + (b-d)*(1.0-f.y);
+}
+bool outside(vec4 plane, vec3 center, float radius) {
+    return dot(plane, vec4(center, 1.0)) < -radius * length(plane.xyz);
+}
+bool inFrustum(vec3 center, float radius) {
+    mat4 rows = transpose(p.viewProj);
+    // Vulkan clip volume: -w <= x,y <= w, 0 <= z <= w.
+    return !(outside(rows[3]+rows[0], center, radius) || outside(rows[3]-rows[0], center, radius) ||
+             outside(rows[3]+rows[1], center, radius) || outside(rows[3]-rows[1], center, radius) ||
+             outside(rows[2], center, radius) || outside(rows[3]-rows[2], center, radius));
+}
+void main() {
+    ivec2 offset = ivec2(gl_GlobalInvocationID.xy);
+    if (offset.x >= abs(p.grid.z) || offset.y >= p.grid.w) return;
+    ivec2 cell = p.grid.xy + offset;
+    if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, ivec2(625)))) return;
+    uint seed = hash(uint(cell.x) + uint(cell.y)*625u);
+    vec2 xz = -50.0 + (vec2(cell) + vec2(random(seed,1u), random(seed,2u))) * 0.16;
+    float distanceToCamera = length(xz - p.eyeRadius.xz);
+    if (distanceToCamera >= p.eyeRadius.w) return;
+    vec2 uv = xz / 100.0 + 0.5;
+    float rawHeight = textureLod(heightMap, uv, 0.0).r;
+    if (rawHeight <= 0.0) return;
+    // Same height transitions as terrain.frag; suppress sandy/rocky/snowy areas.
+    float grassWeight = smoothstep(p.levels.x-1.5, p.levels.x+1.5, rawHeight) *
+                        (1.0-smoothstep(p.levels.y-2.0, p.levels.y+2.0, rawHeight));
+    float biome = smoothstep(0.35, 0.85, grassWeight);
+    if (biome <= 0.0) return;
+    float mask = p.config.z > 0.0 ? mix(0.12, 1.0, textureLod(placementMask, uv*p.config.z, 0.0).r) : 1.0;
+    float fade = 1.0 - smoothstep(p.eyeRadius.w*0.55, p.eyeRadius.w, distanceToCamera);
+    if (random(seed,3u) >= p.config.x*biome*mask*fade) return;
+    float h = p.config.y * mix(0.65, 1.35, random(seed,4u));
+    float width = h * mix(0.09, 0.17, random(seed,5u));
+    vec3 base = vec3(xz.x, terrainHeight(uv)-0.025, xz.y);
+    // Bound the entire blade, including the maximum possible wind displacement.
+    float radius = h*(1.4+p.config.w) + width;
+    if (p.grid.z > 0 && !inFrustum(base, radius)) return;
+    // At most one invocation per world cell, so no overflow of the 625^2 buffer.
+    uint index = atomicAdd(command.instanceCount, 1u);
+    visible.blades[index].positionHeight = vec4(base, h);
+    visible.blades[index].widthAngleColorPhase = vec4(width, random(seed,6u)*6.2831853,
+                                                      random(seed,7u), random(seed,8u)*6.2831853);
+}
