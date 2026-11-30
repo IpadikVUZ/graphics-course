@@ -35,6 +35,7 @@ struct DecalGpu
 {
   glm::mat4 worldToBox{1.f};
   glm::mat4 boxToWorld{1.f};
+  glm::mat4 boxToClip{1.f};
   glm::vec4 tint{1.f};
 
   glm::vec4 controls{1.f, 1.f, 1.f, 0.f};
@@ -43,7 +44,7 @@ struct DecalGpu
 struct DecalPush
 {
   glm::mat4 invViewProj{1.f};
-  glm::vec4 screenSize{1280.f, 720.f, 0.f, 0.f};
+  glm::vec4 eye{0.f, 30.f, 70.f, 0.f};
 
   glm::vec4 settings{0.f, 1.f, 1.f, 1.f};
 };
@@ -51,5 +52,5 @@ struct DecalPush
 static_assert(sizeof(NoiseSettings) == 32);
 static_assert(sizeof(DrawSettings) == 128);
 static_assert(sizeof(LightingSettings) == 112);
-static_assert(sizeof(DecalGpu) == 160);
+static_assert(sizeof(DecalGpu) == 224);
 static_assert(sizeof(DecalPush) == 96);

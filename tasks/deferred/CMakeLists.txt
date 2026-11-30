@@ -20,6 +20,7 @@ target_add_shaders(deferred
   shaders/rocks.frag
   shaders/fullscreen.vert
   shaders/lighting.frag
+  shaders/decal.vert
   shaders/decal.frag
   shaders/decal_generate.comp
 )

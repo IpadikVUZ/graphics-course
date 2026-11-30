@@ -1,4 +1,5 @@
 #version 450
+invariant gl_Position;
 
 struct Vertex {
     vec4 position;
@@ -45,7 +46,7 @@ void main() {
 
     mat3 normalMatrix = mat3(instance.transform);
     oWorld = world;
-    oNormal = normalize(normalMatrix * v.normal.xyz);
+    oNormal = normalize(transpose(inverse(normalMatrix)) * v.normal.xyz);
     oTangent = vec4(normalize(normalMatrix * v.tangent.xyz), v.tangent.w);
     oUV = v.uv.xy;
     oColor = instance.color;

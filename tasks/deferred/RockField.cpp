@@ -1,5 +1,6 @@
 #include "RockField.hpp"
 #include "PipelineDepth.hpp"
+#include "GBufferFormats.hpp"
 #include <etna/GlobalContext.hpp>
 #include <etna/Etna.hpp>
 #include <etna/PipelineManager.hpp>
@@ -250,14 +251,12 @@ void RockField::setupPipelines()
   depth_pipeline::configure(depthInfo, true, true, vk::CompareOp::eLess);
   depthPipeline = manager.createGraphicsPipeline("instanced_rocks_depth", depthInfo);
 
-  const std::array<vk::Format,2> formats = {
-    vk::Format::eR8G8B8A8Unorm, vk::Format::eR16G16B16A16Sfloat};
   for (uint32_t i = 0; i < 2; ++i)
   {
     auto info = etna::GraphicsPipeline::CreateInfo{
       .rasterizationConfig = raster,
       .fragmentShaderOutput = {
-        .colorAttachmentFormats = {formats[i], formats[i]},
+        .colorAttachmentFormats = {gbuffer::formats[i][0], gbuffer::formats[i][1], gbuffer::formats[i][2]},
         .depthAttachmentFormat = vk::Format::eD32Sfloat,
       },
     };
@@ -497,7 +496,6 @@ void RockField::render(vk::CommandBuffer cmd, const etna::Image& heightMap,
     });
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline.getVkPipelineLayout(),
                            0, {descriptor.getVkSet()}, {});
-    cmd.bindVertexBuffers(0, {mesh.vertices.get()}, {0});
     cmd.bindIndexBuffer(mesh.indices.get(), 0, vk::IndexType::eUint32);
     cmd.drawIndexed(mesh.indexCount, uint32_t(visible[model].size()), 0, 0, 0);
   }
